@@ -309,6 +309,12 @@ class Explorer:
                     await self.sync_weight()
             except Exception:
                 self.logger.error(f"Error in Explorer: {traceback.format_exc()}")
+                if self.config.full_rollout_batch:
+                    try:
+                        await asyncio.wait_for(self.shutdown(), timeout=15)
+                    except Exception:
+                        self.logger.exception("Explorer cleanup failed")
+                    raise
                 break
         self.logger.info(
             f"--------------------\n> Explorer ({self.config.explorer.name}) finished.\n--------------------"
@@ -494,6 +500,10 @@ class Explorer:
             await self._nccl_weights_update()
         else:  # pull weights from Synchronizer
             await self._pull_latest_weights()
+        if self.config.full_rollout_batch:
+            versions = await asyncio.gather(*(model.model_version_async for model in self.models))
+            if not versions or any(v != self.explore_step_num for v in versions):
+                raise RuntimeError(f"Expected policy {self.explore_step_num}, got {versions}")
         self.logger.info(
             f"Explorer sync_weights at step {self.explore_step_num} finished, model version = {self.model_version}."
         )
@@ -519,7 +529,15 @@ class Explorer:
 
         metric = {"rollout/model_version": self.model_version}
         with Timer(metric, "explorer/time/wait_explore_step"):
-            result = await self.rollout_coordinator.finalize_train_batch.remote(step)
+            options = {}
+            if self.config.full_rollout_batch:
+                # A batch can take four waves of per-task timeouts.
+                options["timeout"] = self.config.buffer.trainer_input.experience_buffer.max_read_timeout
+            result = await self.rollout_coordinator.finalize_train_batch.remote(step, **options)
+            if self.config.full_rollout_batch and (
+                result["metrics"].get("experience_pipeline/tasks") != self.config.buffer.batch_size
+            ):
+                raise RuntimeError(f"Missing scored trajectories for step {step}")
         if self.taskset is not None:
             self.taskset.feedback(result["metrics"])
         metric.update(result["metrics"])
@@ -565,8 +583,8 @@ class Explorer:
             except asyncio.CancelledError:
                 pass
         if self.rollout_coordinator:
-            await self.rollout_coordinator.shutdown.remote()
-            self.rollout_coordinator = None
+            coordinator, self.rollout_coordinator = self.rollout_coordinator, None
+            await coordinator.shutdown.remote()
         if self.monitor:
             self.monitor.close()
             self.monitor = None
@@ -576,6 +594,9 @@ class Explorer:
         for auxiliary_model_list in self.auxiliary_models:
             for model in auxiliary_model_list:
                 handlers.append(model.shutdown())
+        if self.config.full_rollout_batch:
+            self.models = []
+            self.auxiliary_models = []
         await asyncio.gather(*handlers)
         self.logger.info(
             f"Explorer ({self.config.explorer.name}) shutdown successfully at step {self.explore_step_num}."

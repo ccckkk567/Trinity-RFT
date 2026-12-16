@@ -53,6 +53,9 @@ class TrinityPolicyLoss:
             if "old_log_probs" in data.keys():
                 fields.append("old_log_probs")
         fields = list(dict.fromkeys(fields))
+        uses_total = getattr(self.policy_loss_fn, "uses_batch_num_tokens", False)
+        if uses_total:
+            fields.remove("batch_num_tokens")
         padded_data = data.select(*fields).to_padded_tensor()
 
         response_mask = padded_data["response_mask"].to(bool)
@@ -65,6 +68,13 @@ class TrinityPolicyLoss:
 
         metrics = {}
 
+        if uses_total:
+            from verl.utils import tensordict_utils as tu
+
+            count = tu.get_non_tensor_data(data, "batch_num_tokens", default=None)
+            if count is None or count <= 0:
+                raise ValueError("Missing or empty OPD token count")
+            model_inputs["batch_num_tokens"] = count
         pg_loss, pg_loss_metrics = self.policy_loss_fn(logprob=log_prob, **model_inputs)
         prefix_metrics(src_metrics=pg_loss_metrics, prefix="actor", dst_metrics=metrics)
         policy_loss = pg_loss

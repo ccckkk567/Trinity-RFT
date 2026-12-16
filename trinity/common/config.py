@@ -1052,6 +1052,12 @@ class Config:
             )
         return envs
 
+    @property
+    def full_rollout_batch(self) -> bool:
+        from trinity.algorithm import ALGORITHM_TYPE
+
+        return getattr(ALGORITHM_TYPE.get(self.algorithm.algorithm_type), "full_rollout_batch", False)
+
     def get_checkpoint_job_dir(self) -> str:
         """Get the checkpoint job dir."""
         return os.path.join(self.checkpoint_root_dir, self.project, self.group, self.name)

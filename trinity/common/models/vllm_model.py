@@ -18,6 +18,7 @@ from trinity.common.models.mm_utils import (
     vLLMMultiModalRender,
 )
 from trinity.common.models.model import BaseInferenceModel
+from trinity.common.models.selected import chosen_logprobs
 from trinity.common.models.vllm_patch import get_vllm_version
 from trinity.common.models.vllm_worker import get_trinity_worker_cls_name
 from trinity.utils.device import get_collective_backend
@@ -299,17 +300,9 @@ class vLLMRolloutModel(BaseInferenceModel):
                         torch.tensor(output.outputs[i].token_ids, dtype=torch.int32),
                     )
                 ),
-                logprobs=torch.cat(
-                    (
-                        torch.tensor(
-                            [
-                                list(logprob_dict.values())[0].logprob
-                                for logprob_dict in output.outputs[i].logprobs
-                            ],
-                            dtype=torch.float32,
-                        ),
-                    )
-                ),
+                logprobs=torch.tensor(chosen_logprobs(output.outputs[i]), dtype=torch.float32),
+                info={"finish_reason": output.outputs[i].finish_reason},
+                action_mask=[] if not output.outputs[i].token_ids else None,
                 prompt_length=len(output.prompt_token_ids),
                 prompt_text=self.tokenizer.decode(output.prompt_token_ids),
                 response_text=output.outputs[i].text,

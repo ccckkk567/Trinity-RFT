@@ -71,6 +71,10 @@ class Trainer:
     async def prepare(self) -> None:
         """Prepare the trainer."""
         await self.engine.prepare()
+        if self.config.full_rollout_batch:
+            from trinity.recipes.rsi_opd.progress import require_loaded_step
+
+            require_loaded_step(self.config.checkpoint_job_dir, self.train_step_num)
         self.last_sync_step = self.train_step_num
         await self.synchronizer.set_trainer_status.remote(RunningStatus.RUNNING)
         self.logger.info("Trainer is ready.")
@@ -103,6 +107,10 @@ class Trainer:
 
     async def train(self) -> str:
         """Train the model."""
+        strict = self.config.full_rollout_batch
+        if strict:
+            from trinity.recipes.rsi_opd.progress import checkpoint, receipt, record_update
+
         while self.train_step_num < self.total_steps:
             try:
                 metrics = {}
@@ -125,7 +133,13 @@ class Trainer:
                 # to the same directory.
                 if need_sync and not (need_save and self.sync_method == SyncMethod.CHECKPOINT):
                     metrics.update(await self.sync_weight())
+                if strict:
+                    if not need_sync or self.last_sync_step != self.train_step_num:
+                        raise RuntimeError("OPD step was not published")
+                    record_update(self.config.checkpoint_job_dir, self.train_step_num, exps, metrics)
                 if need_save:
+                    if strict:
+                        receipt(self.config.checkpoint_job_dir, self.train_step_num, ready=False)
                     # Only block for the final step (when total_steps is
                     # finite) to avoid stalling the training loop on earlier
                     # saves. The HF-model write for save_hf_checkpoint="last"
@@ -136,10 +150,13 @@ class Trainer:
                     )
                     metrics.update(
                         await self.save_checkpoint(
-                            block_until_saved=is_final_step,
+                            block_until_saved=is_final_step or strict,
                             save_as_hf=save_as_hf,
                         )
                     )
+                    if strict:
+                        receipt(self.config.checkpoint_job_dir, self.train_step_num, ready=True)
+                        checkpoint(self.config.checkpoint_job_dir, self.train_step_num)
                     if need_sync:
                         # Update sync bookkeeping even though sync_weight was
                         # skipped — save_checkpoint already wrote the weights
@@ -149,11 +166,17 @@ class Trainer:
                 if self.config.trainer.enable_preview:
                     self._log_experiences(repr_samples)
                 self.monitor.log(metrics, self.train_step_num)
-            except StopAsyncIteration:
+            except StopAsyncIteration as exc:
+                if strict:
+                    await self.synchronizer.set_trainer_status.remote(RunningStatus.STOPPED)
+                    raise RuntimeError("FIFO closed before the last OPD update") from exc
                 self.logger.info("No more samples to train. Stopping training.")
                 break
             except Exception:
                 self.logger.error(f"Error in Trainer:\n{traceback.format_exc()}")
+                if strict:
+                    await self.synchronizer.set_trainer_status.remote(RunningStatus.STOPPED)
+                    raise
                 break
 
         # Always perform a final save to guarantee:
@@ -168,9 +191,10 @@ class Trainer:
         # Checkpoint managers deduplicate saves by tracking the latest
         # saved global_step per component, so re-saving an already-written
         # component is a safe no-op.
-        await self.save_checkpoint(
-            block_until_saved=True, save_as_hf=self.save_hf_checkpoint != "never"
-        )
+        if not strict:  # OPD already saved the final step synchronously.
+            await self.save_checkpoint(
+                block_until_saved=True, save_as_hf=self.save_hf_checkpoint != "never"
+            )
         await self.synchronizer.set_trainer_status.remote(RunningStatus.STOPPED)
         self.logger.info("--------------------\n> Trainer finished.\n--------------------")
         return self.config.trainer.name
@@ -405,6 +429,8 @@ def get_trainer_wrapper(config: Config) -> TrainEngineWrapper:
     """Get a trainer wrapper."""
     if config.trainer.trainer_type == "verl":
         if is_verl_legacy():
+            if config.full_rollout_batch:
+                raise RuntimeError("OPD requires the veRL 0.8 engine")
             from trinity.trainer.verl_legacy.verl_trainer import VerlPPOTrainerWrapper
 
             return VerlPPOTrainerWrapper(config)

@@ -253,12 +253,16 @@ def both(config: Config) -> StageStatus:
         if config.synchronizer.sync_method in (SyncMethod.NCCL, SyncMethod.HCCL):
             synchronizer = Synchronizer.get_actor(namespace=config.ray_namespace)
             ray.get(synchronizer.coordinate_weight_sync_setup.remote())
-        ray.get(
-            [
-                explorer.sync_weight.remote(),
-                trainer.sync_weight.remote(),
-            ]
-        )
+        if config.full_rollout_batch:
+            ray.get(trainer.sync_weight.remote())
+            ray.get(explorer.sync_weight.remote())
+        else:
+            ray.get(
+                [
+                    explorer.sync_weight.remote(),
+                    trainer.sync_weight.remote(),
+                ]
+            )
         ready_ref, wait_ref = ray.wait(
             [
                 explorer.explore.remote(),
@@ -268,7 +272,9 @@ def both(config: Config) -> StageStatus:
         )
 
         ready = ray.get(ready_ref[0])
-        if ready == config.trainer.name:
+        if config.full_rollout_batch:
+            ray.get(wait_ref, timeout=config.synchronizer.sync_timeout)
+        elif ready == config.trainer.name:
             logger.info(
                 "===========================================================\n"
                 "> Launcher detected that the `Trainer` process has finished.\n"
@@ -311,7 +317,7 @@ def both(config: Config) -> StageStatus:
                 logger.warning("Weight sync teardown skipped (actors may have already exited).")
         ray.wait(
             [explorer.shutdown.remote(), trainer.shutdown.remote()],
-            timeout=config.synchronizer.sync_timeout,
+            timeout=15 if config.full_rollout_batch else config.synchronizer.sync_timeout,
             num_returns=2,
         )
 
@@ -420,7 +426,9 @@ def run(
                 prev_stage_checkpoint = get_latest_hf_checkpoint_path(stage_config)
         else:
             cfg.check_and_update()
-            run_stage(cfg)
+            status = run_stage(cfg)
+            if cfg.full_rollout_batch and not status.success:
+                raise typer.Exit(code=1)
 
     finally:
         if dlc:

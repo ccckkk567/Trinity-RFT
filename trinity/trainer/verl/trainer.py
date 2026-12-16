@@ -234,6 +234,9 @@ class VERLTrainer(TrainEngineWrapper):
         # ---------------
         self.algorithm_config = global_config.algorithm
         self.algorithm = ALGORITHM_TYPE.get(self.algorithm_config.algorithm_type)
+        if getattr(self.algorithm, "full_rollout_batch", False):
+            if self.config.actor.optim.optimizer != "AdamW" or self.config.actor.ppo_epochs != 1:
+                raise ValueError("OPD requires AdamW and one pass per batch")
         if self.algorithm.compute_advantage_in_trainer:
             self.advantage_fn = ADVANTAGE_FN.get(self.algorithm_config.advantage_fn)(
                 **self.algorithm_config.advantage_fn_args
@@ -792,23 +795,27 @@ class VERLTrainer(TrainEngineWrapper):
         return batch
 
     def _update_actor(self, batch: DataProto, metrics: Dict) -> DataProto:
-        batch_td = batch.to_tensordict()
-        batch_td = left_right_2_no_padding(batch_td)
-        calculate_entropy = self.algorithm_config.entropy_loss_fn != "none"
-        ppo_mini_batch_size = self.config.actor.ppo_mini_batch_size
-        ppo_epochs = self.config.actor.ppo_epochs
-        seed = self.config.actor.data_loader_seed
-        shuffle = self.config.actor.shuffle
+        if getattr(self.algorithm, "full_rollout_batch", False):
+            from trinity.recipes.rsi_opd.logic import actor_batch
+
+            longest = int(batch.batch["attention_mask"].sum(-1).max().item())
+            options = actor_batch(len(batch), longest, self.global_config.trainer.max_token_len_per_gpu)
+        else:
+            size = self.config.actor.ppo_mini_batch_size
+            options = dict(
+                global_batch_size=size,
+                mini_batch_size=size,
+                epochs=self.config.actor.ppo_epochs,
+                dataloader_kwargs={"shuffle": self.config.actor.shuffle},
+            )
+        batch_td = left_right_2_no_padding(batch.to_tensordict())
         tu.assign_non_tensor(
             batch_td,
-            calculate_entropy=calculate_entropy,
-            global_batch_size=ppo_mini_batch_size,
-            mini_batch_size=ppo_mini_batch_size,
-            epochs=ppo_epochs,
-            seed=seed,
-            dataloader_kwargs={"shuffle": shuffle},
+            calculate_entropy=self.algorithm_config.entropy_loss_fn != "none",
+            seed=self.config.actor.data_loader_seed,
             temperature=batch.meta_info.get("temperature", self.global_config.model.temperature),
             compute_loss=True,
+            **options,
         )
         actor_output = self.actor_rollout_wg.update_actor(batch_td)
         actor_output = tu.get(actor_output, "metrics")
@@ -816,6 +823,10 @@ class VERLTrainer(TrainEngineWrapper):
         if "actor/mfu" in actor_output:
             actor_output["perf/mfu/actor"] = actor_output.pop("actor/mfu")
         metrics.update(reduce_metrics(actor_output))
+        if getattr(self.algorithm, "full_rollout_batch", False):
+            from trinity.recipes.rsi_opd.logic import check_update
+
+            check_update(metrics)
         return batch
 
     def _update_critic(self, batch: DataProto, metrics: Dict) -> DataProto:

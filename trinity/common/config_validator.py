@@ -697,16 +697,15 @@ class ExplorerConfigValidator(ConfigValidator):
         config.explorer.rollout_model.ray_namespace = config.ray_namespace
         config.explorer.rollout_model.sync_method = config.synchronizer.sync_method
         config.explorer.rollout_model.checkpoint_job_dir = config.checkpoint_job_dir
-        if (
-            config.mode == "colocate"
-            and config.explorer.rollout_model.gpu_memory_utilization > 0.25
-        ):
-            config.explorer.rollout_model.gpu_memory_utilization = 0.25
-            # hardcode to use GPU 0 in colocate mode
-            config.explorer.rollout_model.cuda_visible_devices = "0"
-            self.logger.warning(
-                "In `colocate` mode, `explorer.rollout_model.gpu_memory_utilization` is set to 0.25."
-            )
+        if config.mode == "colocate":
+            model = config.explorer.rollout_model
+            if model.gpu_memory_utilization > 0.25:
+                model.gpu_memory_utilization = 0.25
+                self.logger.warning("Capping colocated rollout GPU memory utilization at 0.25.")
+            if not model.cuda_visible_devices:
+                visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+                if visible and "," not in visible:
+                    model.cuda_visible_devices = visible
         if config.mode == "serve":
             # in 'serve' mode, we always enable openai api for rollout model
             config.explorer.rollout_model.enable_openai_api = True
