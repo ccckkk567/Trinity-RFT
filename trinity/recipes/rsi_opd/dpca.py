@@ -23,7 +23,10 @@ def parse_response(tokenizer, ids, prompt):
         ranges = (range(start, len(ids)), range(0))
     else:
         ranges = (range(0), range(len(ids)))
-    excluded = set(tokenizer.all_special_ids) | set(markers.values())
+    excluded = {i for i, token in getattr(tokenizer, "added_tokens_decoder", {}).items()
+                if token.special}
+    excluded.update(markers.values())
+    excluded.add(getattr(tokenizer, "eos_token_id", None))
     out = {"tool": False, "ranges": {}}
     for field, positions in zip(("reasoning", "content"), ranges):
         indices = [i for i in positions if ids[i] not in excluded]
@@ -34,30 +37,47 @@ def parse_response(tokenizer, ids, prompt):
 
 
 def boundaries(tokenizer, ids, indices):
-    """Group incomplete UTF-8 pieces until the decoder can round-trip a character.
-
-    Never assign a boundary inside a replacement character. Token indices stay
-    absolute even when template tokens have been removed from the student text.
-    """
-    spans, chunks, start, offset = [], [], 0, 0
-    for j, index in enumerate(indices):
+    """Map each contiguous run to bytes, keeping gaps in absolute token indices."""
+    native = getattr(tokenizer, "tml_tokenizer", tokenizer)
+    raw = getattr(native, "decode_bytes", None)
+    def decode(a, b):
         try:
-            chunk = tokenizer.decode([ids[k] for k in indices[start:j + 1]],
-                                     clean_up_tokenization_spaces=False)
+            return tokenizer.decode([ids[i] for i in indices[a:b]],
+                                    clean_up_tokenization_spaces=False)
         except UnicodeDecodeError:
-            continue
-        if not chunk or chunk.endswith("\ufffd"):
-            continue
-        data = chunk.encode()
-        if "\ufffd" not in chunk and index - indices[start] == j - start:
-            spans.append((offset, offset + len(data), indices[start], index + 1))
-        chunks.append(data)
-        offset += len(data)
-        start = j + 1
-    full = tokenizer.decode([ids[k] for k in indices], clean_up_tokenization_spaces=False).encode()
-    if not full.startswith(b"".join(chunks)):
-        raise ValueError("Non-reversible decoder boundaries")
-    return full, spans
+            return "\ufffd"
+
+    data = bytearray()
+    spans = []
+    start = 0
+    while start < len(indices):
+        first = indices[start]
+        end = start + 1
+        if raw is not None:
+            chunk = raw([ids[first]])
+        else:
+            # Qwen's text decoder can withhold a UTF-8 prefix or emit U+FFFD.
+            # Accumulate only within this run. An inert empty token must not
+            # acquire a neighbour's score just because it precedes it.
+            chunk = decode(start, end)
+            while (not chunk or chunk.endswith("\ufffd")) and end < len(indices):
+                if indices[end] != indices[end - 1] + 1:
+                    break
+                end += 1
+                chunk = decode(start, end)
+            if end > start + 1 and chunk == decode(start + 1, end):
+                start += 1
+                continue
+            if "\ufffd" in chunk:
+                data.extend(decode(start, start + 1).encode())
+                start += 1
+                continue
+            chunk = chunk.encode()
+        if chunk:
+            spans.append((len(data), len(data) + len(chunk), first, indices[end - 1] + 1))
+            data.extend(chunk)
+        start = end
+    return bytes(data), spans
 
 
 def project_segment(student, old, teacher, scores):
@@ -106,21 +126,54 @@ def project_segment(student, old, teacher, scores):
 
 
 def locate(tokenizer, ids, weights, parts):
-    """Restrict search to the final supervised assistant turn, excluding its wrappers."""
-    first = next(i for i, weight in enumerate(weights) if weight > 0)
-    data, spans = boundaries(tokenizer, ids, range(first, len(ids)))
-    limit = len(data)
-    result = {}
-    for field in ("content", "reasoning"):
+    """Match the original bytes in the last assistant's unshifted SFT positions."""
+    fields = [name for name in ("reasoning", "content") if parts[name]]
+    if not fields:
+        return {}
+    native = getattr(tokenizer, "tml_tokenizer", tokenizer)
+    if len(weights) != len(ids) or not any(w > 0 for w in weights):
+        raise ValueError(f"{fields[0]}: no valid current-turn weights")
+    # The public Kimi tokenizer identifies control IDs, including renderer-added
+    # end markers. Never decode these as text, even if the SFT weight is positive.
+    indices = [i for i, w in enumerate(weights) if w > 0 and not native.is_special_token(ids[i])]
+    data, spans = boundaries(tokenizer, ids, indices)
+    edges = {0, len(data)}
+    for left, right in zip(spans, spans[1:]):
+        if left[3] != right[2]:
+            edges.add(right[0])
+
+    def candidates(field):
         text = parts[field].encode()
-        if not text:
+        offset = data.find(text)
+        matches = []
+        while offset >= 0:
+            matches.append((offset, offset + len(text)))
+            offset = data.find(text, offset + 1)
+        return matches
+
+    choices = {name: candidates(name) for name in fields}
+    if len(fields) == 2 and all(choices.values()):
+        # Enforce order before choosing a short repeated substring.
+        last = choices["content"][-1][0]
+        first = choices["reasoning"][0][1]
+        choices["reasoning"] = [m for m in choices["reasoning"] if m[1] <= last]
+        choices["content"] = [m for m in choices["content"] if m[0] >= first]
+
+    result = {}
+    cursor = 0
+    for field, matches in choices.items():
+        matches = [(a, b) for a, b in matches if a >= cursor]
+        exact = [(a, b) for a, b in matches if a in edges and b in edges]
+        matches = exact or matches
+        if len(matches) != 1:
+            if field == "reasoning" or len(fields) == 1:
+                raise ValueError(f"{field}: missing or ambiguous current-turn body")
+            result[field] = []
             continue
-        start = data.rfind(text, 0, limit)
-        if start < 0:
-            raise ValueError(f"Kimi renderer did not preserve the current {field}")
+        start, end = matches[0]
+        cursor = end
         result[field] = [(a - start, b - start, x, y) for a, b, x, y in spans
-                         if start <= a and b <= start + len(text)]
-        limit = start
+                         if start <= a and b <= end]
     return result
 
 
@@ -128,7 +181,24 @@ def project_turn(parts, student_tokenizer, ids, old, teacher, scores):
     mapped, stats = {}, {"degenerate": 0}
     for field, indices in parts["ranges"].items():
         stats[field + "_tokens"] = len(indices)
-        _, spans = boundaries(student_tokenizer, ids, indices)
+        data, spans = boundaries(student_tokenizer, ids, indices)
+        body = parts[field].encode()
+        if data != body:
+            # A lossy decoder must not shift all later teacher positions.
+            prefix = 0
+            for left, right in zip(data, body):
+                if left != right:
+                    break
+                prefix += 1
+            suffix = 0
+            for left, right in zip(reversed(data[prefix:]), reversed(body[prefix:])):
+                if left != right:
+                    break
+                suffix += 1
+            delta = len(body) - len(data)
+            spans = ([(a, b, x, y) for a, b, x, y in spans if b <= prefix]
+                     + [(a + delta, b + delta, x, y) for a, b, x, y in spans
+                        if a >= len(data) - suffix])
         targets, count = project_segment(spans, old, teacher.get(field, []), scores)
         stats["degenerate"] += count
         stats[field + "_valid"] = len(targets)

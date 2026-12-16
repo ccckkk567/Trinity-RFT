@@ -1,7 +1,9 @@
 """Student-only collection, with one independent TextWorld process per slot."""
 import asyncio
 import json
+import logging
 import os
+import signal
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -27,8 +29,30 @@ def student(path):
 async def receive(proc):
     line = await proc.stdout.readline()
     if not line:
-        raise RuntimeError(f"ALFWorld worker exited early: {await proc.wait()}")
+        raise RuntimeError(f"ALFWorld worker closed stdout early (status={proc.returncode})")
     return json.loads(line)
+
+
+async def close_worker(proc, stop):
+    proc.stdin.close()
+    killed = False
+    try:
+        code = await asyncio.wait_for(proc.wait(), 15)
+    except TimeoutError:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass  # It exited between wait and kill. Only the exit code is authoritative.
+            else:
+                killed = True
+        try:
+            code = await asyncio.wait_for(proc.wait(), 5)
+        except TimeoutError as exc:
+            raise RuntimeError("Could not reap ALFWorld worker") from exc
+    if code == 0 or (stop == "time_limit" and killed and code == -signal.SIGKILL):
+        return
+    raise RuntimeError(f"ALFWorld worker failed: code={code}, stop={stop}, killed={killed}")
 
 
 class AlfworldWorkflow(Workflow):
@@ -48,23 +72,21 @@ class AlfworldWorkflow(Workflow):
             stdout=asyncio.subprocess.PIPE, limit=1024 * 1024,
         )
         try:
-            return await self.collect(proc, item, spec, tokenizer)
-        finally:
-            proc.stdin.close()
+            rows = await self.collect(proc, item, spec, tokenizer)
+        except BaseException:
             try:
-                code = await asyncio.wait_for(proc.wait(), 15)
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
-                raise RuntimeError("ALFWorld worker failed to close") from None
-            if code:
-                raise RuntimeError(f"ALFWorld worker failed: {code}")
+                await close_worker(proc, None)
+            except BaseException:
+                logging.getLogger(__name__).exception("Worker cleanup failed for slot %s", item["slot"])
+            raise
+        await close_worker(proc, rows[-1].info["stop"])
+        return rows
 
     async def collect(self, proc, item, spec, tokenizer):
         initial = await receive(proc)
         history = [dict(role="system", content=spec["system"]),
                    dict(role="user", content=initial["observation"])]
-        rows = []
+        rows, prompt = [], []
         started = time.time()
         stop, issue, won, steps = "step_limit", None, False, 0
         budget = asyncio.timeout(spec["timeout_sec"])
@@ -106,7 +128,8 @@ class AlfworldWorkflow(Workflow):
                     reply = await receive(proc)
                     row.info.update(action=action, observation=reply["observation"])
                     steps += 1
-                    history.extend([dict(role="assistant", reasoning_content="", content=parts["content"]),
+                    history.extend([dict(role="assistant", reasoning="", reasoning_content="",
+                                         content=parts["content"], tool_calls=[]),
                                     dict(role="user", content="Observation:\n" + reply["observation"])])
                     won = reply["won"]
                     if won or reply["done"]:

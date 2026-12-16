@@ -7,6 +7,7 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import is_zipfile
 
 ROUNDS = (8, 16, 24)
@@ -63,13 +64,23 @@ def actor(root, step):
     return root / f"global_step_{step}" / "actor"
 
 
-def complete(root, step, update):
+def has_fsdp_state(root, step):
     directory = actor(root, step)
-    saved = directory / "opd_saved.json"
-    if saved.exists() and read(saved).get("attempt_id") != update["attempt_id"]:
-        return False
     return all(is_zipfile(directory / f"{part}_world_size_1_rank_0.pt")
                for part in ("model", "optim", "extra_state"))
+
+
+def saved_attempt(root, step):
+    try:
+        saved = read(actor(root, step) / "opd_saved.json")
+    except (OSError, ValueError):
+        return None
+    return saved.get("attempt_id") if isinstance(saved, dict) else None
+
+
+def complete(root, step, update):
+    owner = saved_attempt(root, step)
+    return bool(owner and owner == update["attempt_id"] and has_fsdp_state(root, step))
 
 
 def recovery_step(root, branch):
@@ -109,15 +120,71 @@ def current_evaluations(index):
 def has_weights(hf):
     for name in ("model.safetensors", "pytorch_model.bin"):
         index = hf / (name + ".index.json")
-        files = set(read(index)["weight_map"].values()) if index.exists() else {name}
-        if files and all((hf / f).is_file() and (hf / f).stat().st_size for f in files):
+        if index.exists():
+            try:
+                files = set(read(index)["weight_map"].values())
+            except (OSError, KeyError, TypeError, AttributeError, ValueError):
+                return False
+            return bool(files) and all(
+                isinstance(f, str) and Path(f).name == f
+                and (hf / f).is_file() and (hf / f).stat().st_size for f in files
+            )
+        if (hf / name).is_file() and (hf / name).stat().st_size:
             return True
     return False
 
 
+def retire_hf(root, step):
+    """Only called for a conflicting or incomplete export, never the FSDP files."""
+    folder = actor(root, step)
+    hf = folder / "huggingface"
+    if hf.exists():
+        hf.rename(folder.parent / f"superseded-hf-{time.time_ns()}")
+    index = root / "checkpoints.json"
+    entries = read(index) if index.exists() else {}
+    if entries.pop(str(step), None) is not None:
+        write_json(index, entries)
+    log = root / "eval_index.jsonl"
+    for (k, _), item in current_evaluations(log).items():
+        if k == step:
+            append(log, dict(item, historical=True))
+
+
 def receipt(directory, step, *, ready):
-    attempt = os.environ["OPD_ATTEMPT_ID"] if ready else None
-    write_json(actor(Path(directory), step) / "opd_saved.json", {"attempt_id": attempt})
+    root = Path(directory)
+    owner = os.environ["OPD_ATTEMPT_ID"]
+    update = active(root)[step]
+    if update["attempt_id"] != owner:
+        raise RuntimeError(f"Cannot overwrite inherited step {step}")
+    if ready:
+        if not has_fsdp_state(root, step):
+            raise RuntimeError(f"Incomplete FSDP files at step {step}")
+    else:
+        if complete(root, step, update):
+            raise RuntimeError(f"Step {step} already saved by {owner}")
+        # A native joint save can write HF files before returning. Isolate the
+        # previous export before the backend starts, while ownership is known.
+        retire_hf(root, step)
+    write_json(actor(root, step) / "opd_saved.json", {"attempt_id": owner if ready else None})
+
+
+def supplement(hf, base):
+    hf.mkdir(exist_ok=True)
+    for name in ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+                 "chat_template.jinja", "special_tokens_map.json", "vocab.json", "merges.txt"):
+        if not (hf / name).exists() and (base / name).is_file():
+            shutil.copy2(base / name, hf / name)
+
+
+def hf_ready(hf):
+    try:
+        template = hf / "chat_template.jinja"
+        return bool(has_weights(hf) and read(hf / "config.json").get("model_type")
+                    and (hf / "tokenizer.json").stat().st_size
+                    and ((template.is_file() and template.stat().st_size)
+                         or read(hf / "tokenizer_config.json").get("chat_template")))
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def checkpoint(directory, step):
@@ -126,27 +193,37 @@ def checkpoint(directory, step):
     folder = actor(root, step)
     if not complete(root, step, update):
         raise RuntimeError(f"Missing complete FSDP checkpoint at step {step}")
-    hf = folder / "huggingface"
-    hf.mkdir(exist_ok=True)
-    base = Path(os.environ["OPD_STUDENT"])
-    for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
-                 "special_tokens_map.json", "vocab.json", "merges.txt"):
-        if not (hf / name).exists() and (base / name).is_file():
-            shutil.copy2(base / name, hf / name)
-    if not has_weights(hf):
-        subprocess.run([sys.executable, "-m", "verl.model_merger", "merge", "--backend", "fsdp",
-                        "--local_dir", str(folder), "--target_dir", str(hf)], check=True)
-    if (not has_weights(hf) or not read(hf / "config.json").get("model_type")
-            or not (hf / "tokenizer.json").is_file()
-            or not ((hf / "chat_template.jinja").exists()
-                    or read(hf / "tokenizer_config.json").get("chat_template"))):
-        raise RuntimeError(f"Incomplete HF export: {hf}")
     index = root / "checkpoints.json"
     entries = read(index) if index.exists() else {}
-    entries[str(step)] = dict(size=os.environ["SIZE"], seed=42, method="pure_opd",
-                              round=step // 8, step=step, update=step, attempts=step * 16,
-                              attempt_id=update["attempt_id"], hf_path=str(hf))
-    write_json(index, entries)
+    previous = entries.get(str(step))
+    if previous and previous["attempt_id"] != update["attempt_id"]:
+        # A legacy failed save can leave a predecessor's index and weights.
+        retire_hf(root, step)
+        previous = None
+    hf = folder / "huggingface"
+    base = Path(os.environ["OPD_STUDENT"])
+    supplement(hf, base)
+    if not has_weights(hf):
+        # The merger reads config from actor/huggingface. Never let a failed
+        # merge leave apparently usable weights at the published path.
+        with TemporaryDirectory(dir=folder.parent, prefix="merge-") as tmp:
+            target = Path(tmp)
+            subprocess.run([sys.executable, "-m", "verl.model_merger", "merge", "--backend", "fsdp",
+                            "--local_dir", str(folder), "--target_dir", str(target)], check=True)
+            supplement(target, hf)
+            if not hf_ready(target):
+                raise RuntimeError(f"Incomplete HF conversion at step {step}")
+            retire_hf(root, step)
+            previous = None
+            target.rename(hf)
+    if not hf_ready(hf):
+        raise RuntimeError(f"Incomplete HF export: {hf}")
+    entry = dict(size=os.environ["SIZE"], seed=42, method="pure_opd",
+                 round=step // 8, step=step, update=step, attempts=step * 16,
+                 attempt_id=update["attempt_id"], hf_path=str(hf))
+    if previous != entry:
+        entries[str(step)] = entry
+        write_json(index, entries)
 
 
 def require_loaded_step(directory, step):
@@ -173,18 +250,19 @@ def record_update(directory, step, rows, metrics):
 
 def verify(root):
     branch = active(root)
-    slots = sorted(x["slot"] for x in records(root / "episodes.jsonl")
+    slots = sorted((x["slot"], x["update"]) for x in records(root / "episodes.jsonl")
                    if branch.get(x["update"], {}).get("attempt_id") == x["attempt_id"])
-    if len(branch) != 24 or slots != list(range(384)):
+    if len(branch) != 24 or slots != [(i, i // 16 + 1) for i in range(384)]:
         raise RuntimeError(f"Unfinished OPD: {len(branch)} updates, {len(slots)} slots")
     for step in ROUNDS:
         checkpoint(root, step)
-    write_json(root / "finished.json", {"attempt_id": branch[24]["attempt_id"]})
+    finished = root / "finished.json"
+    result = {"attempt_id": branch[24]["attempt_id"]}
+    if not finished.exists() or read(finished) != result:
+        write_json(finished, result)
 
 
 def start(root, mode):
-    from trinity.manager.state_manager import StateManager
-
     root.mkdir(parents=True, exist_ok=True)
     branch = active(root)
     k = recovery_step(root, branch)
@@ -194,6 +272,11 @@ def start(root, mode):
         return 24
     if mode == "train" and ((root / "attempts.jsonl").exists() or any(root.glob("global_step_*"))):
         raise RuntimeError("Existing training state. Use submit.sh resume for this size")
+    for step in ROUNDS:
+        if step <= k:
+            checkpoint(root, step)
+    from trinity.manager.state_manager import StateManager
+
     previous = list(records(root / "attempts.jsonl"))
     attempts = list(records(root / "started.jsonl"))
     prior = previous[-1]["attempt_id"] if previous else None
@@ -213,9 +296,6 @@ def start(root, mode):
                    resume_from_step=k, job=os.environ["SLURM_JOB_ID"], started=time.time())
     append(root / "attempts.jsonl", attempt)
     write_json(root / "current.json", attempt)
-    for step in ROUNDS:
-        if step <= k:
-            checkpoint(root, step)
     return k
 
 

@@ -238,6 +238,7 @@ def both(config: Config) -> StageStatus:
     explorer = Explorer.get_actor(config)
     trainer = Trainer.get_actor(config)
     started_at = time.perf_counter()
+    failed = False
     try:
         ray.get([explorer.__ray_ready__.remote(), trainer.__ray_ready__.remote()])
         ray.get(
@@ -299,6 +300,7 @@ def both(config: Config) -> StageStatus:
         )
     except Exception as exc:
         error = _build_stage_error(exc)
+        failed = config.full_rollout_batch
         logger.error(f"Explorer or Trainer failed:\n{error.traceback_text}")
         return StageStatus(
             stage="both",
@@ -316,8 +318,11 @@ def both(config: Config) -> StageStatus:
             except Exception:
                 logger.warning("Weight sync teardown skipped (actors may have already exited).")
         ray.wait(
-            [explorer.shutdown.remote(), trainer.shutdown.remote()],
-            timeout=15 if config.full_rollout_batch else config.synchronizer.sync_timeout,
+            [
+                explorer.shutdown.remote(failed=True) if failed else explorer.shutdown.remote(),
+                trainer.shutdown.remote(),
+            ],
+            timeout=22 if failed else config.synchronizer.sync_timeout,
             num_returns=2,
         )
 

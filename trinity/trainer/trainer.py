@@ -140,10 +140,8 @@ class Trainer:
                 if need_save:
                     if strict:
                         receipt(self.config.checkpoint_job_dir, self.train_step_num, ready=False)
-                    # Only block for the final step (when total_steps is
-                    # finite) to avoid stalling the training loop on earlier
-                    # saves. The HF-model write for save_hf_checkpoint="last"
-                    # is handled unconditionally by the post-loop save below.
+                    # OPD waits for FSDP files before acknowledging the save.
+                    # Other recipes retain asynchronous intermediate saves.
                     is_final_step = self.train_step_num >= self.total_steps
                     save_as_hf = self.save_hf_checkpoint == "always" or (
                         is_final_step and self.save_hf_checkpoint == "last"
@@ -155,6 +153,7 @@ class Trainer:
                         )
                     )
                     if strict:
+                        # HF publication can fail independently of a durable FSDP save.
                         receipt(self.config.checkpoint_job_dir, self.train_step_num, ready=True)
                         checkpoint(self.config.checkpoint_job_dir, self.train_step_num)
                     if need_sync:

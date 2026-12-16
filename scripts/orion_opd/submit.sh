@@ -7,9 +7,22 @@ exec 9>"$OPD_LOG/submit.lock"
 flock -n 9 || { echo "Another submission in progress" >&2; exit 1; }
 action=${1:?prepare | train | resume | eval | collect}
 shift
-active=$(squeue -h -u "$USER" -o '%i')
+active=$(squeue -h -u "$USER" -o '%i|%T|%r')
 running() {
-    [[ -s $OPD_LOG/$1.id ]] && grep -Fxq "$(cat "$OPD_LOG/$1.id")" <<< "$active"
+    local label=$1 recorded job state reason
+    [[ -s $OPD_LOG/$label.id ]] || return 1
+    recorded=$(cat "$OPD_LOG/$label.id")
+    while IFS='|' read -r job state reason; do
+        [[ $job == "$recorded" ]] || continue
+        if [[ $action == resume && $label == evaluate-* && $state == PENDING &&
+              $reason == DependencyNeverSatisfied ]]; then
+            echo "Ignoring unsatisfiable evaluation $job. Optional: scancel $job" >&2
+            return 1
+        fi
+        echo "Active $label job $job ($state $reason)" >&2
+        return 0
+    done <<< "$active"
+    return 1
 }
 
 submit_job() {
@@ -38,7 +51,7 @@ submit_job() {
     echo "$id" > "$OPD_LOG/$label.id"
     printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$kind" "$target" "${OPD_RUN_DIR:-$OPD_ROOT}" \
         "$OPD_LOG/opd-$label-$id.out" | tee -a "$OPD_LOG/jobs.tsv"
-    active+=$'\n'"$id"
+    active+=$'\n'"$id|PENDING|Submitted"
 }
 
 case "$action" in

@@ -47,6 +47,7 @@ class Explorer:
         self.model_type = config.explorer.rollout_model.engine_type
         self.model_allocator = Allocator(config.explorer)
         self.models: List[ModelWrapper] = []
+        self._failure_cleanup = None
         self.auxiliary_models: List[List[ModelWrapper]] = []
         self.taskset = (
             get_taskset_scheduler(explorer_state=explorer_state, config=config)
@@ -275,10 +276,10 @@ class Explorer:
                 self._async_watch_task = asyncio.create_task(self._watch_trainer_sync_signal())
                 self.logger.info("Trainer sync watcher task started.")
             self.logger.info("Explorer is ready.")
-        except Exception as e:
+        except Exception:
             self.logger.error(f"Error during explorer preparation: {traceback.format_exc()}")
-            await self.shutdown()
-            raise e
+            await self.shutdown(failed=self.config.full_rollout_batch)
+            raise
 
     async def get_weight(self, name: str) -> torch.Tensor:
         """Get the weight of the loaded model (For checkpoint weights update)."""
@@ -310,10 +311,7 @@ class Explorer:
             except Exception:
                 self.logger.error(f"Error in Explorer: {traceback.format_exc()}")
                 if self.config.full_rollout_batch:
-                    try:
-                        await asyncio.wait_for(self.shutdown(), timeout=15)
-                    except Exception:
-                        self.logger.exception("Explorer cleanup failed")
+                    await self.shutdown(failed=True)
                     raise
                 break
         self.logger.info(
@@ -573,7 +571,21 @@ class Explorer:
         if self.monitor is not None:
             self.monitor.log(metric, step)
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, failed: bool = False) -> None:
+        if not failed:
+            await self._shutdown(failed=False)
+            return
+        # Explorer and Launcher can see the same failure concurrently.
+        if self._failure_cleanup is None:
+            self._failure_cleanup = asyncio.create_task(
+                asyncio.wait_for(self._shutdown(failed=True), timeout=20)
+            )
+        try:
+            await asyncio.shield(self._failure_cleanup)
+        except Exception:
+            self.logger.exception("Explorer cleanup failed")
+
+    async def _shutdown(self, *, failed: bool) -> None:
         # Stop the FULLY_ASYNC background watcher before tearing down models.
         self._async_watch_stopped = True
         if self._async_watch_task is not None and not self._async_watch_task.done():
@@ -584,7 +596,13 @@ class Explorer:
                 pass
         if self.rollout_coordinator:
             coordinator, self.rollout_coordinator = self.rollout_coordinator, None
-            await coordinator.shutdown.remote()
+            if failed:
+                try:
+                    await coordinator.shutdown.remote(failed=True)
+                except Exception:
+                    self.logger.exception("Coordinator cleanup failed, continuing model shutdown")
+            else:
+                await coordinator.shutdown.remote()
         if self.monitor:
             self.monitor.close()
             self.monitor = None

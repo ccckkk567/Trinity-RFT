@@ -18,17 +18,21 @@ async def suffix_scores(client, prompt, first):
 
 
 class Kimi:
-    async def prepare(self, model_id, student_path):
-        import tinker
+    def prepare_renderer(self, model_id):
         from tinker_cookbook.model_info import get_recommended_renderer_name
         from tinker_cookbook.renderers import get_renderer
         from tinker_cookbook.tokenizer_utils import get_tokenizer
-        from transformers import AutoTokenizer
 
-        self.student = AutoTokenizer.from_pretrained(student_path)
         self.tokenizer = get_tokenizer(model_id)
         self.name = get_recommended_renderer_name(model_id)
         self.renderer = get_renderer(self.name, self.tokenizer)
+
+    async def prepare(self, model_id, student_path):
+        import tinker
+        from transformers import AutoTokenizer
+
+        self.student = AutoTokenizer.from_pretrained(student_path)
+        self.prepare_renderer(model_id)
         self.service = tinker.ServiceClient()
         self.client = await self.service.create_sampling_client(base_model=model_id)
         self.session = self.service.holder.get_session_id()
@@ -48,6 +52,8 @@ class Kimi:
         examples = self.renderer.build_supervised_examples(
             chat, train_on_what=TrainOnWhat.LAST_ASSISTANT_TURN
         )
+        if not examples:
+            raise ValueError("No current assistant turn in Kimi SFT output")
         prompt, weights = examples[-1]
         spans = locate(self.tokenizer, prompt.to_ints(), weights.tolist(), parts)
         return prompt, spans
@@ -57,7 +63,14 @@ class Kimi:
         parts = parse_response(self.student, ids, row.tokens[:row.prompt_length].tolist())
         spans, scores = {}, []
         if parts["reasoning"] or parts["content"]:
-            prompt, spans = self.render(row.messages, parts)
+            try:
+                prompt, spans = self.render(row.messages, parts)
+            except Exception as error:
+                fields = [key for key in ("reasoning", "content") if parts[key]]
+                raise RuntimeError(
+                    f"Kimi render failed slot={row.info['slot']} turn={row.eid.step} "
+                    f"segments={fields}: {error}"
+                ) from error
             starts = [span[2] for segment in spans.values() for span in segment]
             if starts:
                 first = min(starts)

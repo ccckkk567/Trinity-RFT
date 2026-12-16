@@ -75,15 +75,20 @@ class RolloutCoordinator:
             await self._init_scheduler()
         self.running = True
 
-    async def shutdown(self) -> None:
-        """Stop background work and close owned dependencies."""
+    async def shutdown(self, *, failed: bool = False) -> None:
+        """Release the pipeline even if a failed batch leaves a stuck scheduler."""
         self.running = False
-        if self.scheduler is not None:
-            await self.scheduler.stop()
-            self.scheduler = None
-        if self.experience_pipeline is not None:
-            await self.experience_pipeline.close()
-            self.experience_pipeline = None
+        scheduler, self.scheduler = self.scheduler, None
+        pipeline, self.experience_pipeline = self.experience_pipeline, None
+        try:
+            if scheduler is not None:
+                if failed:
+                    await asyncio.wait_for(scheduler.stop(), timeout=8)
+                else:
+                    await scheduler.stop()
+        finally:
+            if pipeline is not None:
+                await pipeline.close()
 
     async def _init_experience_pipeline(self):
         """Create the experience pipeline owned by this coordinator actor."""

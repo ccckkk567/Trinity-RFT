@@ -14,7 +14,7 @@ from rsiforteaching.workflows.experiment import shared_score
 
 sys.path.append(os.environ["OPD_REPO"])
 from trinity.recipes.rsi_opd.progress import (  # noqa: E402
-    COUNTS, append, current_evaluations, evaluations, read, weight_identity,
+    COUNTS, active, append, current_evaluations, evaluations, hf_ready, read, weight_identity,
 )
 
 CONFIG = "configs/experiments/alfworld-formal.yaml"
@@ -52,7 +52,10 @@ def main():
     root = Path(os.environ["OPD_RUN_DIR"])
     index = root / "eval_index.jsonl"
     checkpoints = read(root / "checkpoints.json")
-    if not (root / "finished.json").exists():
+    branch = active(root)
+    finished = root / "finished.json"
+    if (len(branch) != 24 or not finished.exists()
+            or read(finished).get("attempt_id") != branch[24]["attempt_id"]):
         raise RuntimeError("Evaluate only a verified training run")
     selected = evaluations(args.step, args.split)
     if args.step in (None, 0):
@@ -69,6 +72,9 @@ def main():
             hf_path=cfg["student"]["model_path"],
         )
         hf = entry["hf_path"]
+        if step and (entry["step"] != step or entry["attempt_id"] != branch[step]["attempt_id"]
+                     or not hf_ready(Path(hf))):
+            raise RuntimeError(f"Missing or stale HF export for step {step}. Use resume")
         identity = weight_identity(hf)
         previous = current_evaluations(index).get((step, split))
         if (previous and previous["hf_path"] == hf and previous["weights"] == identity
