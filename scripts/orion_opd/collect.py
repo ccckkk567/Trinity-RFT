@@ -5,9 +5,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-sys.path.append(os.environ["OPD_REPO"])
+sys.path.insert(0, os.environ["OPD_REPO"])
 from trinity.recipes.rsi_opd.progress import (  # noqa: E402
-    COUNTS, active, current_evaluations, evaluations, hf_ready, read, records, weight_identity,
+    COUNTS, ROUNDS, active, cached_point, current_evaluations, evaluation_entry, evaluations,
+    read, records, recovery_step, train_complete, weight_identity,
 )
 
 
@@ -64,7 +65,47 @@ def gpu_hours(ids):
     return sum(allocations.values()) / 3600, "complete"
 
 
-def collect(root, group, size, jobs):
+MATRIX = [(0, split) for split in COUNTS] + evaluations()
+COLUMNS = {
+    "runs": ("run_id target size student method seed teacher run_dir attempt_count last_attempt_job "
+             "active_step recovery_step train_complete eval_points eval_complete").split(),
+    "rounds": ("run_id size seed round step hf_path attempt_id evaluation_complete missing_splits "
+               "feedback independent_dev test attempts updates won env_steps turns generated body "
+               "valid coverage M reasoning_tokens content_tokens reasoning_valid content_valid "
+               "first_limit_rate acted_rate repeated_rate format_errors truncated").split(),
+    "evaluations": ("run_id step split round method attempt_id hf_path data_source total success_rate "
+                    "source_kind job run metrics").split(),
+    "costs": ("run_id size official_attempts actual_attempts extra_attempts official_updates "
+              "actual_updates extra_updates official_train_tokens actual_train_tokens extra_train_tokens "
+              "official_generated actual_generated extra_generated official_calls actual_calls extra_calls "
+              "input_tokens official_input_tokens extra_input_tokens suffix_tokens official_suffix_tokens "
+              "extra_suffix_tokens sessions cached_tokens billed_usd shared_r0_splits "
+              "shared_r0_incremental_gpu_hours train_gpu_hours train_gpu_status "
+              "evaluate_gpu_hours evaluate_gpu_status").split(),
+}
+
+
+def evaluation_rows(root, meta, entries):
+    current = current_evaluations(root / "eval_index.jsonl")
+    for key in current.keys() - set(MATRIX):
+        print(f"Ignoring unexpected evaluation {meta['target']} {key}", file=sys.stderr)
+    for step, split in MATRIX:
+        item = current.get((step, split))
+        entry = entries[step]
+        if item and entry:
+            try:
+                identity = weight_identity(entry["hf_path"])
+                if cached_point(root, meta, entry, split, item, identity):
+                    yield {k: item[k] for k in COLUMNS["evaluations"]}
+                    continue
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                print(f"Cannot verify {meta['target']} {step} {split}: {exc}", file=sys.stderr)
+        print(f"Missing or invalid {meta['target']} {step} {split}", file=sys.stderr)
+
+
+def collect(root, attempts, jobs, tables):
+    meta = read(root / "run.json")
+    size, group, run_id = meta["size"], meta["target"], meta["run_id"]
     branch = active(root)
 
     def effective(row):
@@ -76,32 +117,13 @@ def collect(root, group, size, jobs):
     used = [r for r in calls if effective(r)]
     started = list(records(root / "started.jsonl"))
     all_updates = list(records(root / "updates.jsonl"))
-    points = {}
-    shared_splits = []
     index = root / "checkpoints.json"
     exports = read(index) if index.is_file() else {}
-    for item in current_evaluations(root / "eval_index.jsonl").values():
-        step, split = item["step"], item["split"]
-        entry = exports.get(str(step), {})
-        hf = item["hf_path"]
-        if step and (branch.get(step, {}).get("attempt_id") != item["attempt_id"]
-                     or entry.get("attempt_id") != item["attempt_id"] or entry.get("hf_path") != hf
-                     or entry.get("step") != step or not hf_ready(Path(hf))):
-            continue
-        try:
-            if weight_identity(hf) != item["weights"]:
-                continue
-            metrics = read(Path(item["metrics"]))
-            if (metrics["total"] != COUNTS[split] or metrics["student"] != hf
-                    or metrics["split"] != split or metrics["round"] != 0
-                    or not 0 <= metrics["success_rate"] <= 1):
-                raise ValueError("inconsistent evaluation")
-        except (OSError, KeyError, TypeError, ValueError) as exc:
-            print(f"Skipping {size} {step} {split}: {exc}", file=sys.stderr)
-            continue
-        if item["shared"]:
-            shared_splits.append(split)
-        points[step, split] = metrics["success_rate"]
+    entries = {k: evaluation_entry(root, meta, branch, exports, k) for k in (0, *ROUNDS)}
+    rows = list(evaluation_rows(root, meta, entries))
+    tables["evaluations"].extend(rows)
+    points = {(r["step"], r["split"]): r["success_rate"] for r in rows}
+    shared_splits = [r["split"] for r in rows if r["source_kind"] == "shared_r0"]
     rounds = []
     for n in range(4):
         batch = [r for r in episodes if r["round"] == n]
@@ -111,9 +133,11 @@ def collect(root, group, size, jobs):
         steps = sum(r["turns"] for r in batch)
         expected = evaluations(8*n) if n else [(0, split) for split in COUNTS]
         missing = [split for k, split in expected if (k, split) not in points]
+        entry = entries[8*n] or {}
         rounds.append(dict(
+            run_id=run_id, hf_path=entry.get("hf_path"), attempt_id=entry.get("attempt_id"),
             evaluation_complete=not missing, missing_splits=",".join(missing),
-            size=size, seed=42, round=n, step=8*n, attempts=len(batch), updates=len(updates),
+            size=size, seed=meta["seed"], round=n, step=8*n, attempts=len(batch), updates=len(updates),
             feedback=points.get((8*n, "dev")), independent_dev=points.get((8*n, "official_dev")),
             test=points.get((8*n, "test")), won=sum(r["won"] for r in batch),
             env_steps=sum(r["env_steps"] for r in batch), turns=steps,
@@ -128,7 +152,7 @@ def collect(root, group, size, jobs):
             truncated=sum(r["issue"] == "generation_limit" for r in batch),
         ))
     costs = dict(
-        size=size, official_attempts=len(episodes), actual_attempts=len(started),
+        run_id=run_id, size=size, official_attempts=len(episodes), actual_attempts=len(started),
         extra_attempts=len(started) - len(episodes), official_updates=len(branch),
         actual_updates=len(all_updates), actual_train_tokens=sum(u["D"] for u in all_updates),
         official_train_tokens=sum(u["D"] for u in branch.values()),
@@ -147,30 +171,43 @@ def collect(root, group, size, jobs):
     for key in ("updates", "train_tokens", "generated"):
         costs["extra_" + key] = costs["actual_" + key] - costs["official_" + key]
     for kind in ("train", "evaluate"):
-        ids = {job for job, op, target, *_ in jobs if op == kind and target == group}
+        ids = {job for job, op, target, directory, _ in jobs
+               if op == kind and target == group
+               and os.path.normpath(directory) == os.path.normpath(root)}
         hours, status = gpu_hours(ids)
         costs[kind + "_gpu_hours"] = hours
         costs[kind + "_gpu_status"] = status
         if hours is None:
             print(f"{size} {kind}: {status}", file=sys.stderr)
-    return rounds, costs
+    tables["costs"].append(costs)
+    tables["rounds"].extend(rounds)
+    tables["runs"].append(dict(
+        run_id=run_id, target=group, size=size, student=meta["student"], method=meta["method"],
+        seed=meta["seed"], teacher=meta["model_id"], run_dir=str(root),
+        attempt_count=len(attempts), last_attempt_job=attempts[-1]["job"],
+        active_step=len(branch), recovery_step=recovery_step(root, branch),
+        train_complete=train_complete(root, branch), eval_points=len(points),
+        eval_complete=len(points) == len(MATRIX) and all(r["evaluation_complete"] for r in rounds),
+    ))
 
 
 def main():
-    root = Path(os.environ["OPD_ROOT"])
-    results = root / "results"
+    results = Path(os.environ["OPD_ROOT"]) / "results"
     results.mkdir(parents=True, exist_ok=True)
-    with (Path(os.environ["OPD_LOG"]) / "jobs.tsv").open() as stream:
-        jobs = list(csv.reader(stream, delimiter="\t"))
-    rounds, costs = [], []
-    for group, size in (("alf08", "0.8B"), ("alf4", "4B")):
-        directory = root / "kimi-opd/alfworld" / f"qwen3.5-{size}-seed42"
-        rows, cost = collect(directory, group, size, jobs)
-        rounds.extend(rows)
-        costs.append(cost)
-    for name, data in (("rounds", rounds), ("costs", costs)):
-        with (results / f"{name}.csv").open("w", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=data[0])
+    log = Path(os.environ["OPD_LOG"]) / "jobs.tsv"
+    jobs = []
+    if log.is_file():
+        with log.open(encoding="utf8", newline="") as stream:
+            jobs = [row for row in csv.reader(stream, delimiter="\t")
+                    if len(row) == 5 and all(row) and row[0].isdigit()]
+    tables = {name: [] for name in COLUMNS}
+    for directory in sorted(set(map(Path, sys.argv[1:]))):
+        attempts = list(records(directory / "attempts.jsonl"))
+        if attempts:
+            collect(directory, attempts, jobs, tables)
+    for name, data in tables.items():
+        with (results / f"{name}.csv").open("w", encoding="utf8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=COLUMNS[name])
             writer.writeheader()
             writer.writerows(data)
     print(results)

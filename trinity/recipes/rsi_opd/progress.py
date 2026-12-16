@@ -12,6 +12,7 @@ from zipfile import is_zipfile
 
 ROUNDS = (8, 16, 24)
 COUNTS = {"dev": 96, "official_dev": 140, "test": 134}
+SOURCES = {"dev": "train_feedback", "official_dev": "valid_seen", "test": "valid_unseen"}
 
 
 def append(path, record):
@@ -220,7 +221,7 @@ def checkpoint(directory, step):
         raise RuntimeError(f"Incomplete HF export: {hf}")
     entry = dict(size=os.environ["SIZE"], seed=42, method="pure_opd",
                  round=step // 8, step=step, update=step, attempts=step * 16,
-                 attempt_id=update["attempt_id"], hf_path=str(hf))
+                 attempt_id=update["attempt_id"], hf_path=str(hf.resolve()))
     if previous != entry:
         entries[str(step)] = entry
         write_json(index, entries)
@@ -262,6 +263,100 @@ def verify(root):
         write_json(finished, result)
 
 
+def train_complete(root, branch):
+    marker = root / "finished.json"
+    return (len(branch) == 24 and marker.is_file()
+            and read(marker).get("attempt_id") == branch[24]["attempt_id"])
+
+
+def evaluation_entry(root, meta, branch, exports, step):
+    """Return the current producer of this weight, independent of evaluation history."""
+    if step == 0:
+        return dict(size=meta["size"], seed=meta["seed"], method="base", round=0,
+                    step=0, attempt_id="base", hf_path=meta["model_path"])
+    entry = exports.get(str(step))
+    if (step not in ROUNDS or step not in branch or not entry
+            or entry.get("step") != step or entry.get("round") != step // 8
+            or entry.get("method") != meta["method"]
+            or entry.get("attempt_id") != branch[step]["attempt_id"]):
+        return None
+    hf = actor(root, step) / "huggingface"
+    if entry.get("hf_path") != str(hf.resolve()) or not hf_ready(hf):
+        return None
+    return entry
+
+
+def metric_path(run, split):
+    return Path(run) / "evaluations" / split / f"{split}-round-000" / "metrics.json"
+
+
+def check_score(result, split, hf, source):
+    if (result["student"] != hf or result["split"] != split or result["round"] != 0
+            or result["data_source"] != source or result["total"] != COUNTS[split]
+            or not 0 <= result["success_rate"] <= 1):
+        raise ValueError(f"Inconsistent {split} evaluation for {hf}")
+
+
+def cached_point(root, meta, entry, split, item, identity):
+    """Shared reports are snapshots. Only local reports can be reopened here."""
+    if not item or not entry:
+        return False
+    step = entry["step"]
+    if (split not in COUNTS or (step and (step, split) not in evaluations())
+            or any(item.get(key) != entry[key] for key in
+                   ("step", "round", "method", "attempt_id", "hf_path"))
+            or item.get("run_id") != meta["run_id"] or item.get("split") != split
+            or item.get("weights") != identity or item.get("data_source") != SOURCES[split]
+            or item.get("total") != COUNTS[split] or not item.get("job")
+            or not isinstance(item.get("success_rate"), (float, int))
+            or not 0 <= item["success_rate"] <= 1 or not isinstance(item.get("run"), str)
+            or not item["run"] or not item.get("metrics")):
+        return False
+    run = Path(item["run"])
+    path = metric_path(run, split)
+    if not run.is_absolute() or str(path) != item["metrics"]:
+        return False
+    if item.get("source_kind") == "shared_r0":
+        return step == 0 and item.get("shared") is True
+    if item.get("source_kind") != "self" or item.get("shared") is not False:
+        return False
+    # Never follow a stale index pointing outside the local evaluation tree.
+    local = root / "eval"
+    try:
+        resolved = local.resolve()
+        normalized = Path(os.path.normpath(path))
+        if not (normalized.is_relative_to(local) or normalized.is_relative_to(resolved)):
+            return False
+        if not path.resolve().is_relative_to(resolved):
+            return False
+        result = read(path)
+        check_score(result, split, entry["hf_path"], SOURCES[split])
+        return result["success_rate"] == item["success_rate"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def create_run(root):
+    import yaml
+
+    env = os.environ
+    spec = Path(env["OPD_STUDENT_SPEC"]).resolve(strict=True)
+    recipe = (Path(env["OPD_EXAMPLE"]) / "alfworld.yaml").resolve(strict=True)
+    config = yaml.safe_load(recipe.read_text(encoding="utf8"))
+    operators = config["data_processor"]["experience_pipeline"]["operators"]
+    scorer, = [op for op in operators if op["name"].split(".")[-1] == "ScoreBatch"]
+    run_id = root.resolve().relative_to(Path(env["OPD_ROOT"]).resolve()).as_posix()
+    write_json(root / "run.json", dict(
+        run_id=run_id, experiment="main", benchmark="alfworld", target=env["OPD_TARGET"],
+        size=env["SIZE"], student=env["OPD_VARIANT"], method=env["OPD_METHOD"],
+        seed=int(env["OPD_SEED"]), model_path=read(spec)["model_path"], student_spec=str(spec),
+        tasks=str((Path(env["OPD_TASK_DIR"]) / "train.jsonl").resolve(strict=True)),
+        recipe=str(recipe), model_id=scorer["args"]["model_id"],
+        batch_size=config["buffer"]["batch_size"], total_steps=config["trainer"]["total_steps"],
+        save_interval=config["trainer"]["save_interval"],
+    ))
+
+
 def start(root, mode):
     root.mkdir(parents=True, exist_ok=True)
     branch = active(root)
@@ -270,8 +365,12 @@ def start(root, mode):
         verify(root)
         print("Already complete, skipping training.", file=sys.stderr)
         return 24
-    if mode == "train" and ((root / "attempts.jsonl").exists() or any(root.glob("global_step_*"))):
-        raise RuntimeError("Existing training state. Use submit.sh resume for this size")
+    history = root / "attempts.jsonl"
+    if mode == "train":
+        if (history.is_file() and history.stat().st_size) or any(root.glob("global_step_*")):
+            raise RuntimeError("Existing training state. Use submit.sh resume for this size")
+        if not (root / "run.json").exists():
+            create_run(root)
     for step in ROUNDS:
         if step <= k:
             checkpoint(root, step)
@@ -292,8 +391,18 @@ def start(root, mode):
     state = StateManager(str(root), trainer_name="trainer", explorer_name="explorer")
     state.save_explorer(k, [{"current_index": 16 * k}])
     state.save_trainer(k, {"current_index": 0})
-    attempt = dict(attempt_id=os.environ["OPD_ATTEMPT_ID"], source_attempt=prior,
-                   resume_from_step=k, job=os.environ["SLURM_JOB_ID"], started=time.time())
+    job = os.environ["SLURM_JOB_ID"]
+    log = os.getenv("OPD_LOG")
+    target = os.getenv("OPD_TARGET")
+    attempt = dict(
+        attempt_id=os.environ["OPD_ATTEMPT_ID"], source_attempt=prior,
+        resume_from_step=k, job=job, started=time.time(),
+        target_tokens=int(os.environ["OPD_TARGET_TOKENS"]) if "OPD_TARGET_TOKENS" in os.environ else None,
+        offload_policy=os.getenv("OPD_OFFLOAD_POLICY", "false").lower() == "true",
+        kimi_concurrency=int(os.getenv("OPD_KIMI_CONCURRENCY", "4")),
+        stdout=str(Path(log) / f"opd-train-{target}-{job}.out") if log and target else None,
+        ray_log=str(Path(log) / f"opd-ray-{job}.log") if log else None,
+    )
     append(root / "attempts.jsonl", attempt)
     write_json(root / "current.json", attempt)
     return k

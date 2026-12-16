@@ -60,16 +60,18 @@ trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 export OPD_RAY_ADDRESS="$ip:$port"
+ray_log="$OPD_LOG/opd-ray-$SLURM_JOB_ID.log"
+printf '\n=== attempt %s ===\n' "$OPD_ATTEMPT_ID" >> "$ray_log"
 setsid ray start --head --block --node-ip-address="$ip" --port="$port" \
     --num-gpus=1 --num-cpus="${SLURM_CPUS_PER_TASK:-16}" --include-dashboard=false \
     --dashboard-port="$dash" --metrics-export-port="$metrics" --dashboard-agent-listen-port="$agent" \
     --runtime-env-agent-port="$runtime" --temp-dir="$RAY_TMPDIR" --disable-usage-stats \
-    > "$TMPDIR/ray.log" 2>&1 8>&- &
+    >> "$ray_log" 2>&1 8>&- &
 head_pid=$!
 export RAY_ADDRESS="$OPD_RAY_ADDRESS"
 ready=false
 for i in {1..60}; do
-    kill -0 "$head_pid" || { echo "Ray failed, see $TMPDIR/ray.log"; exit 1; }
+    kill -0 "$head_pid" || { echo "Ray failed, see $ray_log"; exit 1; }
     if ray status --address="$RAY_ADDRESS" >/dev/null 2>&1 8>&-; then
         ready=true
         break
@@ -77,7 +79,7 @@ for i in {1..60}; do
     sleep 2
 done
 if [[ $ready != true ]]; then
-    echo "Ray did not start, see $TMPDIR/ray.log" >&2
+    echo "Ray did not start, see $ray_log" >&2
     exit 1
 fi
 setsid trinity run --config "$OPD_EXAMPLE/alfworld.yaml" 8>&- &

@@ -291,7 +291,9 @@ class Recipe(unittest.TestCase):
         path = ROOT / "examples/rsi_alfworld_opd/alfworld.yaml"
         if all(importlib.util.find_spec(p) for p in ("torch", "ray", "omegaconf")):
             from trinity.common.config import load_config
-            values = dict(OPD_RUN_NAME="test", OPD_ROOT="/tmp", OPD_RUN_DIR="/tmp/kimi-opd/alfworld/test",
+            values = dict(OPD_CKPT_ROOT="/tmp/main/alfworld", OPD_VARIANT="qwen3.5-4B",
+                          OPD_METHOD="pure_opd", OPD_RUN_NAME="seed-42", OPD_ROOT="/tmp",
+                          OPD_RUN_DIR="/tmp/main/alfworld/qwen3.5-4B/pure_opd/seed-42",
                           OPD_NAMESPACE="test", OPD_RAY_ADDRESS="local", OPD_DEVICE="0", OPD_STUDENT="/base",
                           OPD_STUDENT_SPEC="/input", OPD_TASK_DIR="/tasks", OPD_TARGET_TOKENS="16384",
                           OPD_OFFLOAD_POLICY="false")

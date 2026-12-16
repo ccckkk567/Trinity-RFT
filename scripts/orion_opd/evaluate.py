@@ -1,33 +1,32 @@
 """Use the RSI control environment and its public external-checkpoint CLI."""
 import argparse
 import asyncio
+from copy import deepcopy
 import os
 import secrets
 import socket
 import sys
 from pathlib import Path
 
+from yaml import YAMLError
+
 from rsiforteaching import cli
-from rsiforteaching.config import load_config, run_dir
+from rsiforteaching.config import load_config
 from rsiforteaching.evaluation.metrics import saved_score
 from rsiforteaching.workflows.experiment import shared_score
 
 sys.path.append(os.environ["OPD_REPO"])
 from trinity.recipes.rsi_opd.progress import (  # noqa: E402
-    COUNTS, active, append, current_evaluations, evaluations, hf_ready, read, weight_identity,
+    COUNTS, SOURCES, active, append, cached_point, check_score, current_evaluations,
+    evaluation_entry, evaluations, metric_path, read, train_complete, weight_identity,
 )
 
 CONFIG = "configs/experiments/alfworld-formal.yaml"
 
 
-def metric_path(run, split):
-    return Path(run) / "evaluations" / split / f"{split}-round-000" / "metrics.json"
-
-
-def valid(path, split, hf):
+def valid(path, split, hf, source):
     result = saved_score(path, split, 0, hf)
-    if result["total"] != COUNTS[split]:
-        raise ValueError(f"Partial evaluation: {path}")
+    check_score(result, split, hf, source)
     return result
 
 
@@ -41,69 +40,101 @@ def external(local, student, hf, split):
     return asyncio.run(cli.dispatch(args))["run"]
 
 
+def shared_report(cfg, base, split, hf, source):
+    check = deepcopy(cfg)
+    check["evaluation"]["shared_r0_run"] = str(base)
+    # Test omits individual tasks, so verify the protocol against dev first.
+    shared_score(check, split if split != "test" else "dev", hf)
+    return valid(metric_path(base, split), split, hf, source)
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("local")
     parser.add_argument("--step", type=int, choices=(0, 8, 16, 24))
     parser.add_argument("--split", choices=COUNTS)
+    parser.add_argument("--r0-run", type=Path)
     args = parser.parse_args()
-    size = os.environ["SIZE"]
-    student = f"qwen3.5-{size}"
-    root = Path(os.environ["OPD_RUN_DIR"])
-    index = root / "eval_index.jsonl"
-    checkpoints = read(root / "checkpoints.json")
-    branch = active(root)
-    finished = root / "finished.json"
-    if (len(branch) != 24 or not finished.exists()
-            or read(finished).get("attempt_id") != branch[24]["attempt_id"]):
-        raise RuntimeError("Evaluate only a verified training run")
+    base = args.r0_run
+    if base is not None:
+        if args.step not in (None, 0):
+            parser.error("--r0-run requires R0")
+        if not base.is_absolute() or not base.is_dir() or not os.access(base, os.R_OK | os.X_OK):
+            parser.error("--r0-run requires an accessible absolute directory")
+        base = base.resolve()
     selected = evaluations(args.step, args.split)
     if args.step in (None, 0):
-        selected += [(0, s) for s in COUNTS if args.split in (None, s)]
+        initial = [(0, s) for s in COUNTS if args.split in (None, s)]
+        selected = initial + selected if base else selected + initial
     if not selected:
         parser.error("Test is only available for Base and step 24")
+
+    root = Path(os.environ["OPD_RUN_DIR"])
+    meta = read(root / "run.json")
+    branch = active(root)
+    if not train_complete(root, branch):
+        raise RuntimeError("Evaluate only a verified training run")
+    index = root / "eval_index.jsonl"
+    current = current_evaluations(index)
+    checkpoints = read(root / "checkpoints.json")
+    student = meta["student"]
     cfg = load_config(CONFIG, "base", args.local, student=student)
-    cfg["output_root"] = os.environ.get("RSI_BASE_ROOT", os.environ["WORK"] + "/outputs/rsi-v1.2")
-    base = run_dir(cfg)
-    cfg["evaluation"]["shared_r0_run"] = str(base)
+    model = Path(read(Path(meta["student_spec"]))["model_path"]).resolve(strict=True)
+    if (model != Path(meta["model_path"]).resolve(strict=True)
+            or model != Path(cfg["student"]["model_path"]).resolve(strict=True)):
+        raise ValueError("The evaluation Base differs from the training specification")
+    cfg["student"]["model_path"] = meta["model_path"]
+
     for step, split in selected:
-        entry = checkpoints[str(step)] if step else dict(
-            size=size, seed=42, method="base", round=0, step=0, attempt_id="base",
-            hf_path=cfg["student"]["model_path"],
-        )
-        hf = entry["hf_path"]
-        if step and (entry["step"] != step or entry["attempt_id"] != branch[step]["attempt_id"]
-                     or not hf_ready(Path(hf))):
+        entry = evaluation_entry(root, meta, branch, checkpoints, step)
+        if not entry:
             raise RuntimeError(f"Missing or stale HF export for step {step}. Use resume")
+        hf = entry["hf_path"]
         identity = weight_identity(hf)
-        previous = current_evaluations(index).get((step, split))
-        if (previous and previous["hf_path"] == hf and previous["weights"] == identity
-                and previous["attempt_id"] == entry["attempt_id"]
-                and Path(previous["metrics"]).is_file()):
-            valid(Path(previous["metrics"]), split, hf)
-            print(f"Already evaluated {size} {step} {split}")
-            continue
-        if previous:
-            append(index, dict(previous, historical=True))
-        shared = False
-        if not step and metric_path(base, split).is_file():
+        source = cfg["benchmark"]["data"]["sources"][split]
+        if source != SOURCES[split]:
+            raise ValueError(f"Unexpected ALFWorld data source for {split}: {source}")
+        previous = current.get((step, split))
+        cached = cached_point(root, meta, entry, split, previous, identity)
+        cached_self = cached and previous["source_kind"] == "self"
+        if cached_self:
             try:
-                # RSI Test omits per-task details. Check the same Base protocol
-                # with its Feedback report, then validate Test independently.
-                shared_score(cfg, split if split != "test" else "dev", hf)
-                baseline = valid(metric_path(base, split), split, hf)
-                if baseline.get("data_source") != cfg["benchmark"]["data"]["sources"][split]:
-                    raise ValueError("Base data source mismatch")
-                shared = True
-            except (FileNotFoundError, ValueError) as exc:
-                print(f"Cannot reuse R0 {split}: {exc}")
-        run = str(base) if shared else external(args.local, student, hf, split)
+                valid(Path(previous["metrics"]), split, hf, source)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                print(f"Invalid local result for {step} {split}: {exc}")
+                cached = cached_self = False
+
+        result = None
+        if step == 0 and base is not None:
+            try:
+                result = shared_report(cfg, base, split, hf, source)
+            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, YAMLError) as exc:
+                print(f"Cannot reuse {base} for {split}: {exc}. Falling back to self.")
+                if cached_self:
+                    continue
+            else:
+                if (cached and previous.get("source_kind") == "shared_r0"
+                        and Path(previous["run"]).resolve() == base
+                        and previous["success_rate"] == result["success_rate"]):
+                    continue
+        elif cached and (args.step != 0 or cached_self):
+            print(f"Already evaluated {student} {step} {split}")
+            continue
+
+        shared = result is not None
+        if shared:
+            run = str(base)
+        else:
+            run = external(args.local, student, hf, split)
+            result = valid(metric_path(run, split), split, hf, source)
         path = metric_path(run, split)
-        result = valid(path, split, hf)
-        append(index, dict(entry, split=split, data_source=result["data_source"],
+        # A failed replacement must leave the previous successful row current.
+        append(index, dict(entry, run_id=meta["run_id"], split=split, data_source=source,
                            run=run, metrics=str(path), shared=shared, weights=identity,
+                           source_kind="shared_r0" if shared else "self",
+                           total=result["total"], success_rate=result["success_rate"],
                            job=os.environ["SLURM_JOB_ID"]))
-        print(f"{size} step {step} {split}: {path}")
+        print(f"{student} step {step} {split}: {path}")
 
 
 if __name__ == "__main__":

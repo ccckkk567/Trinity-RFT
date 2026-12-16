@@ -1,7 +1,7 @@
-project: kimi-opd
-group: alfworld
+checkpoint_root_dir: ${oc.env:OPD_CKPT_ROOT}
+project: ${oc.env:OPD_VARIANT}
+group: ${oc.env:OPD_METHOD}
 name: ${oc.env:OPD_RUN_NAME}
-checkpoint_root_dir: ${oc.env:OPD_ROOT}
 mode: colocate
 ray_namespace: ${oc.env:OPD_NAMESPACE}
 continue_from_checkpoint: true
